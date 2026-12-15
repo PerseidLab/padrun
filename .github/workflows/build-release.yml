@@ -1,0 +1,83 @@
+name: Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: "Optional custom tag (e.g. v1.0.3). Leave blank to auto-generate."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: padrun-linux-release
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install system dependencies for Tkinter and Pygame
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            python3-tk \
+            python3-dev \
+            libsdl2-dev \
+            libsdl2-image-dev \
+            libsdl2-mixer-dev \
+            libsdl2-ttf-dev
+
+      - name: Build portable Linux executable
+        run: python3 padrun.py --build-linux
+
+      - name: Verify generated binary
+        run: |
+          test -x dist/padrun
+          ls -lh dist/padrun
+
+      - name: Generate next release tag and title
+        id: next_tag
+        run: |
+          if [ -n "${{ inputs.version_tag }}" ]; then
+            TAG="${{ inputs.version_tag }}"
+          else
+            git fetch --tags --force
+            LATEST_TAG=$(git tag -l 'v*' --sort=-v:refname | head -n 1)
+            RUN_NUM="${{ github.run_number }}"
+
+            if [[ "$LATEST_TAG" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+              MAJOR="${BASH_REMATCH[1]}"
+              MINOR="${BASH_REMATCH[2]}"
+              PATCH="${BASH_REMATCH[3]}"
+              NEXT_PATCH=$((PATCH + 1))
+              TAG="v${MAJOR}.${MINOR}.${NEXT_PATCH}"
+              if git rev-parse "$TAG" >/dev/null 2>&1; then
+                TAG="v${MAJOR}.${MINOR}.${NEXT_PATCH}.${RUN_NUM}"
+              fi
+            else
+              TAG="v0.1.${RUN_NUM}"
+            fi
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "title=padrun linux ${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release and upload binary
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.next_tag.outputs.tag }}
+          name: ${{ steps.next_tag.outputs.title }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            dist/padrun
