@@ -3,6 +3,7 @@ import datetime
 import importlib.util
 import json
 import os
+import shlex
 import shutil
 import signal
 import stat
@@ -42,6 +43,25 @@ NATIVE_BLOCKED_SUFFIXES = {
     ".so",
     ".dylib",
 }
+
+
+def _find_mako_renderer_launcher() -> str | None:
+    """Return path to MAKO Renderer launcher if installed on the system, else None."""
+    candidates: list[Path] = []
+    for name in ("mako-launch", "mako-run"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+        for base in (Path.home() / ".local" / "bin", Path("/usr/local/bin"), Path("/usr/bin")):
+            candidates.append(base / name)
+
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate.resolve())
+        except OSError:
+            continue
+    return None
 
 
 def _has_pip(python_exe: str, extra_env: dict[str, str] | None = None) -> bool:
@@ -219,7 +239,7 @@ def build_portable_linux_executable(output_dir: Path | None = None) -> Path:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="padrun — Portable Controller File Manager")
+    parser = argparse.ArgumentParser(description="padrun — gamepad app and game launcher")
     parser.add_argument(
         "--build-linux",
         "--make-portable",
@@ -264,8 +284,10 @@ DEFAULT_BUTTONS = {
 
 DEFAULT_PROFILE = {
     "mangohud": False,
+    "mako_frame_gen": False,
     "wine_prefix": "",
     "runner_override": "",
+    "wrapper": "",
     "env_vars": "",
     "launch_args": "",
 }
@@ -273,6 +295,7 @@ DEFAULT_PROFILE = {
 DEFAULT_CONFIG = {
     "wine_binary": "wine",
     "custom_wine_binary": "",
+    "default_wrapper": "",
     "favorites_dir": str(DEFAULT_FAV_DIR),
     "favorite_exes": [],
     "launch_profiles": {},
@@ -392,14 +415,306 @@ class ControllerFileManager:
         self.modal_focusables: list = []
         self.modal_focus_idx = 0
         self.ignore_buttons_until_ms = 0
+        self.context_menu = None
+        self.context_menu_open = False
+        self.context_menu_opened_at_ms = 0
 
         self._init_pygame_controllers()
         self._setup_styles()
         self._build_ui()
+        self._setup_text_editing_support()
         self._bind_events()
         self._load_directory(self.current_dir)
         self._poll_controller()
         self._poll_processes()
+
+    def _now_ms(self) -> int:
+        try:
+            return pygame.time.get_ticks()
+        except Exception:
+            return int(datetime.datetime.now().timestamp() * 1000)
+
+    def _is_text_input_widget(self, widget) -> bool:
+        if widget is None:
+            return False
+        return isinstance(widget, (tk.Entry, ttk.Entry, tk.Text, tk.Spinbox))
+
+    def _is_readonly_widget(self, widget) -> bool:
+        try:
+            state = str(widget.cget("state"))
+            return state in {"readonly", "disabled"}
+        except Exception:
+            return False
+
+    def _has_selection(self, widget) -> bool:
+        try:
+            if isinstance(widget, tk.Text):
+                return bool(widget.tag_ranges("sel"))
+            return bool(widget.selection_present())
+        except Exception:
+            return False
+
+    def _has_clipboard_text(self) -> bool:
+        try:
+            content = self.root.clipboard_get()
+            return bool(content)
+        except Exception:
+            return False
+
+    def _dismiss_context_menu(self, _event=None, force: bool = False) -> None:
+        if not force and self.context_menu_open and (self._now_ms() - self.context_menu_opened_at_ms) < 150:
+            return
+        if self.context_menu is not None:
+            try:
+                if self.context_menu.winfo_exists():
+                    self.context_menu.destroy()
+            except Exception:
+                pass
+            self.context_menu = None
+        self.context_menu_open = False
+
+    def _on_outside_click_dismiss_menu(self, event) -> None:
+        if not self.context_menu_open or self.context_menu is None:
+            return
+        if (self._now_ms() - self.context_menu_opened_at_ms) < 150:
+            return
+        try:
+            if not self.context_menu.winfo_exists():
+                self.context_menu = None
+                self.context_menu_open = False
+                return
+            x0 = self.context_menu.winfo_rootx()
+            y0 = self.context_menu.winfo_rooty()
+            x1 = x0 + self.context_menu.winfo_width()
+            y1 = y0 + self.context_menu.winfo_height()
+            if not (x0 <= event.x_root <= x1 and y0 <= event.y_root <= y1):
+                self._dismiss_context_menu(force=True)
+        except Exception:
+            self._dismiss_context_menu(force=True)
+
+    def _select_all_text(self, widget) -> str:
+        self._dismiss_context_menu(force=True)
+        if not self._is_text_input_widget(widget):
+            return ""
+        try:
+            widget.focus_set()
+            if isinstance(widget, tk.Text):
+                widget.tag_add("sel", "1.0", "end-1c")
+                widget.mark_set("insert", "end-1c")
+                widget.see("insert")
+            else:
+                widget.selection_range(0, tk.END)
+                widget.icursor(tk.END)
+        except Exception:
+            pass
+        return "break"
+
+    def _copy_text(self, widget) -> str:
+        self._dismiss_context_menu(force=True)
+        if not self._is_text_input_widget(widget):
+            return ""
+        try:
+            text_to_copy = ""
+            if isinstance(widget, tk.Text):
+                if widget.tag_ranges("sel"):
+                    text_to_copy = widget.get("sel.first", "sel.last")
+            else:
+                if widget.selection_present():
+                    text_to_copy = widget.selection_get()
+                else:
+                    text_to_copy = widget.get()
+            if text_to_copy:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(text_to_copy)
+        except Exception:
+            pass
+        return "break"
+
+    def _cut_text(self, widget) -> str:
+        self._dismiss_context_menu(force=True)
+        if not self._is_text_input_widget(widget) or self._is_readonly_widget(widget):
+            return ""
+        try:
+            if isinstance(widget, tk.Text):
+                if widget.tag_ranges("sel"):
+                    text_to_cut = widget.get("sel.first", "sel.last")
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(text_to_cut)
+                    widget.delete("sel.first", "sel.last")
+            else:
+                if widget.selection_present():
+                    text_to_cut = widget.selection_get()
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(text_to_cut)
+                    widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
+        except Exception:
+            pass
+        return "break"
+
+    def _paste_text(self, widget) -> str:
+        self._dismiss_context_menu(force=True)
+        if not self._is_text_input_widget(widget) or self._is_readonly_widget(widget):
+            return ""
+        try:
+            clip_text = self.root.clipboard_get()
+        except Exception:
+            return "break"
+        if not clip_text:
+            return "break"
+        try:
+            widget.focus_set()
+            if isinstance(widget, tk.Text):
+                if widget.tag_ranges("sel"):
+                    widget.delete("sel.first", "sel.last")
+                widget.insert("insert", clip_text)
+                widget.see("insert")
+            else:
+                if widget.selection_present():
+                    widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
+                widget.insert(tk.INSERT, clip_text)
+        except Exception:
+            pass
+        return "break"
+
+    def _delete_text(self, widget) -> str:
+        self._dismiss_context_menu(force=True)
+        if not self._is_text_input_widget(widget) or self._is_readonly_widget(widget):
+            return ""
+        try:
+            widget.focus_set()
+            if isinstance(widget, tk.Text):
+                if widget.tag_ranges("sel"):
+                    widget.delete("sel.first", "sel.last")
+                else:
+                    widget.delete("insert")
+            else:
+                if widget.selection_present():
+                    widget.delete(tk.SEL_FIRST, tk.SEL_LAST)
+                else:
+                    idx = widget.index(tk.INSERT)
+                    widget.delete(idx)
+        except Exception:
+            pass
+        return "break"
+
+    def _show_text_context_menu(self, event) -> str:
+        widget = event.widget
+        if not self._is_text_input_widget(widget):
+            return ""
+
+        self._dismiss_context_menu(force=True)
+
+        parent_win = widget.winfo_toplevel()
+        popup = tk.Toplevel(parent_win)
+        popup.overrideredirect(True)
+        popup.configure(bg=THEME["border"])
+        try:
+            popup.transient(parent_win)
+        except Exception:
+            pass
+
+        inner = tk.Frame(popup, bg=THEME["bg_elevated"], padx=2, pady=2)
+        inner.pack(fill=tk.BOTH, expand=True)
+
+        readonly = self._is_readonly_widget(widget)
+        has_sel = self._has_selection(widget)
+        has_clip = self._has_clipboard_text()
+
+        items = [
+            (
+                "Cut           Ctrl+X",
+                bool(has_sel and not readonly),
+                lambda w=widget: self._cut_text(w),
+            ),
+            (
+                "Copy          Ctrl+C",
+                bool(has_sel or isinstance(widget, (tk.Entry, ttk.Entry, tk.Spinbox))),
+                lambda w=widget: self._copy_text(w),
+            ),
+            (
+                "Paste         Ctrl+V",
+                bool(has_clip and not readonly),
+                lambda w=widget: self._paste_text(w),
+            ),
+            (
+                "Delete        Del",
+                bool(not readonly),
+                lambda w=widget: self._delete_text(w),
+            ),
+            None,
+            (
+                "Select All    Ctrl+A",
+                True,
+                lambda w=widget: self._select_all_text(w),
+            ),
+        ]
+
+        for item in items:
+            if item is None:
+                tk.Frame(inner, bg=THEME["border"], height=1).pack(fill=tk.X, padx=4, pady=2)
+                continue
+            label_text, enabled, action_fn = item
+            btn = tk.Button(
+                inner,
+                text=label_text,
+                anchor=tk.W,
+                takefocus=False,
+                relief=tk.FLAT,
+                bd=0,
+                padx=12,
+                pady=4,
+                font=("Segoe UI", 9),
+                bg=THEME["bg_elevated"],
+                fg=THEME["fg_primary"] if enabled else THEME["fg_muted"],
+                activebackground=THEME["bg_select"] if enabled else THEME["bg_elevated"],
+                activeforeground="#ffffff" if enabled else THEME["fg_muted"],
+                disabledforeground=THEME["fg_muted"],
+                state=tk.NORMAL if enabled else tk.DISABLED,
+                command=action_fn,
+            )
+            btn.pack(fill=tk.X)
+            if enabled:
+                btn.bind("<Enter>", lambda _e, b=btn: b.configure(bg=THEME["bg_select"], fg="#ffffff"))
+                btn.bind("<Leave>", lambda _e, b=btn: b.configure(bg=THEME["bg_elevated"], fg=THEME["fg_primary"]))
+
+        popup.update_idletasks()
+        menu_w = max(165, popup.winfo_reqwidth())
+        menu_h = popup.winfo_reqheight()
+        screen_w = popup.winfo_screenwidth()
+        screen_h = popup.winfo_screenheight()
+        x_pos = min(max(0, int(event.x_root)), max(0, screen_w - menu_w - 4))
+        y_pos = min(max(0, int(event.y_root)), max(0, screen_h - menu_h - 4))
+        popup.geometry(f"{menu_w}x{menu_h}+{x_pos}+{y_pos}")
+        popup.lift()
+
+        self.context_menu = popup
+        self.context_menu_open = True
+        self.context_menu_opened_at_ms = self._now_ms()
+        try:
+            widget.focus_set()
+        except Exception:
+            pass
+        return "break"
+
+    def _setup_text_editing_support(self) -> None:
+        for cls_name in ("TEntry", "Entry", "Text", "TSpinbox", "Spinbox"):
+            self.root.bind_class(cls_name, "<Control-a>", lambda e: self._select_all_text(e.widget))
+            self.root.bind_class(cls_name, "<Control-A>", lambda e: self._select_all_text(e.widget))
+            self.root.bind_class(cls_name, "<Control-c>", lambda e: self._copy_text(e.widget))
+            self.root.bind_class(cls_name, "<Control-C>", lambda e: self._copy_text(e.widget))
+            self.root.bind_class(cls_name, "<Control-x>", lambda e: self._cut_text(e.widget))
+            self.root.bind_class(cls_name, "<Control-X>", lambda e: self._cut_text(e.widget))
+            self.root.bind_class(cls_name, "<Control-v>", lambda e: self._paste_text(e.widget))
+            self.root.bind_class(cls_name, "<Control-V>", lambda e: self._paste_text(e.widget))
+            self.root.bind_class(cls_name, "<<SelectAll>>", lambda e: self._select_all_text(e.widget))
+            self.root.bind_class(cls_name, "<<Copy>>", lambda e: self._copy_text(e.widget))
+            self.root.bind_class(cls_name, "<<Cut>>", lambda e: self._cut_text(e.widget))
+            self.root.bind_class(cls_name, "<<Paste>>", lambda e: self._paste_text(e.widget))
+            self.root.bind_class(cls_name, "<Button-3>", self._show_text_context_menu)
+            self.root.bind_class(cls_name, "<ButtonRelease-3>", lambda _e: "break" if self.context_menu_open else None)
+
+        self.root.bind_all("<Button-1>", self._on_outside_click_dismiss_menu, add="+")
+        self.root.bind_all("<Escape>", lambda e: self._dismiss_context_menu(e, force=True), add="+")
 
     def _ensure_favorites_dir(self) -> Path:
         raw = str(self.cfg.get("favorites_dir", "") or "").strip()
@@ -446,16 +761,20 @@ class ControllerFileManager:
         key = _norm_path_str(path)
         clean = {
             "mangohud": bool(prof.get("mangohud", False)),
+            "mako_frame_gen": bool(prof.get("mako_frame_gen", False)),
             "wine_prefix": str(prof.get("wine_prefix", "") or "").strip(),
             "runner_override": str(prof.get("runner_override", "") or "").strip(),
+            "wrapper": str(prof.get("wrapper", "") or "").strip(),
             "env_vars": str(prof.get("env_vars", "") or "").strip(),
             "launch_args": str(prof.get("launch_args", "") or "").strip(),
         }
         profiles = self.cfg.setdefault("launch_profiles", {})
         is_default = (
             not clean["mangohud"]
+            and not clean["mako_frame_gen"]
             and not clean["wine_prefix"]
             and not clean["runner_override"]
+            and not clean["wrapper"]
             and not clean["env_vars"]
             and not clean["launch_args"]
         )
@@ -473,8 +792,10 @@ class ControllerFileManager:
         return any(
             [
                 bool(prof.get("mangohud", False)),
+                bool(prof.get("mako_frame_gen", False)),
                 bool(str(prof.get("wine_prefix", "") or "").strip()),
                 bool(str(prof.get("runner_override", "") or "").strip()),
+                bool(str(prof.get("wrapper", "") or "").strip()),
                 bool(str(prof.get("env_vars", "") or "").strip()),
                 bool(str(prof.get("launch_args", "") or "").strip()),
             ]
@@ -574,6 +895,8 @@ class ControllerFileManager:
             self.ctrl_var.set(self._active_controller_label())
 
     def _on_focus_out(self, _event=None) -> None:
+        if not self.context_menu_open:
+            self._dismiss_context_menu()
         self.root.after(40, self._sync_focus_state)
 
     def _sync_focus_state(self) -> None:
@@ -584,6 +907,7 @@ class ControllerFileManager:
             self.ctrl_var.set(self._active_controller_label())
 
     def _register_modal_focusables(self, win, focusables: list, initial_idx: int = 0) -> None:
+        self._dismiss_context_menu(force=True)
         self.active_modal = win
         self.modal_focusables = [w for w in focusables if w.winfo_exists()]
         self.modal_focus_idx = max(0, min(initial_idx, max(0, len(self.modal_focusables) - 1)))
@@ -592,6 +916,7 @@ class ControllerFileManager:
         self._apply_modal_focus()
 
     def _clear_modal_focusables(self, win=None) -> None:
+        self._dismiss_context_menu(force=True)
         if win is None or self.active_modal is win:
             self.active_modal = None
             self.modal_focusables = []
@@ -634,6 +959,7 @@ class ControllerFileManager:
             pass
 
     def _close_active_modal(self) -> None:
+        self._dismiss_context_menu(force=True)
         if self.notice_win is not None and self.notice_win.winfo_exists():
             self.close_notice()
             return
@@ -749,7 +1075,7 @@ class ControllerFileManager:
         )
 
     def _build_ui(self) -> None:
-        self.root.title("padrun — Portable Controller File Manager")
+        self.root.title("padrun — gamepad app and game launcher")
         self.root.geometry("1120x640")
         self.root.minsize(820, 460)
 
@@ -819,7 +1145,7 @@ class ControllerFileManager:
         legend_bar.pack(fill=tk.X)
         legend_text = (
             "D-Pad / L-Stick: Move (List & Menus)   •   A / Enter: Open Dir / Launch / Activate   •   "
-            "B / Backspace: Up / Close Menu   •   Select: Fav/Unfav   •   Y: Home/Fav   •   Start: Settings"
+            "B / Backspace: Up / Close Menu   •   Ctrl+A/C/X/V & Right-Click: Text Edit   •   Select: Fav/Unfav   •   Y: Home/Fav   •   Start: Settings"
         )
         ttk.Label(legend_bar, text=legend_text, style="Muted.TLabel").pack(side=tk.LEFT)
 
@@ -838,10 +1164,12 @@ class ControllerFileManager:
     def _wine_summary_text(self) -> str:
         default_w = self.cfg.get("wine_binary", "wine") or "wine"
         custom_w = self.cfg.get("custom_wine_binary", "").strip()
+        default_wrap = str(self.cfg.get("default_wrapper", "") or "").strip()
         fav_count = len(self.cfg.get("favorite_exes", []))
         prof_count = len(self.cfg.get("launch_profiles", {}))
         active_mode = f"Active: {Path(custom_w).name} (Custom)" if custom_w else f"Active: {default_w} (Default)"
-        return f"{active_mode}  |  Favs: {fav_count}  |  Profiles: {prof_count}"
+        wrap_part = f"  |  Wrap: {Path(default_wrap.split()[0]).name}" if default_wrap else ""
+        return f"{active_mode}{wrap_part}  |  Favs: {fav_count}  |  Profiles: {prof_count}"
 
     def _update_selection_details(self) -> None:
         entry = self._selected_entry()
@@ -868,6 +1196,7 @@ class ControllerFileManager:
 
     def _show_notice(self, title: str, message: str) -> None:
         """Display a modal popup dismissible via gamepad Confirm/Back or keyboard."""
+        self._dismiss_context_menu(force=True)
         self.close_notice()
         win = tk.Toplevel(self.root)
         win.title(title)
@@ -918,6 +1247,7 @@ class ControllerFileManager:
         self._register_modal_focusables(win, [ok_btn], initial_idx=0)
 
     def close_notice(self) -> None:
+        self._dismiss_context_menu(force=True)
         if self.notice_win is not None:
             win = self.notice_win
             self.notice_win = None
@@ -1076,6 +1406,7 @@ class ControllerFileManager:
         return self.entries[self._current_index()]
 
     def move_selection(self, delta: int) -> None:
+        self._dismiss_context_menu(force=True)
         if self.active_modal is not None and self.active_modal.winfo_exists():
             self._move_modal_focus(delta)
             return
@@ -1084,6 +1415,7 @@ class ControllerFileManager:
         self._select_index(self._current_index() + delta)
 
     def page_selection(self, delta_pages: int) -> None:
+        self._dismiss_context_menu(force=True)
         if self.active_modal is not None and self.active_modal.winfo_exists():
             self._move_modal_focus(delta_pages * 3)
             return
@@ -1093,6 +1425,7 @@ class ControllerFileManager:
         self._select_index(self._current_index() + delta_pages * visible)
 
     def go_parent(self) -> None:
+        self._dismiss_context_menu(force=True)
         if self.active_modal is not None and self.active_modal.winfo_exists():
             self._close_active_modal()
             return
@@ -1102,6 +1435,7 @@ class ControllerFileManager:
             self._load_directory(parent, select_name=old_name)
 
     def toggle_selected_favorite_exe(self) -> None:
+        self._dismiss_context_menu(force=True)
         entry = self._selected_entry()
         if not entry:
             return
@@ -1138,6 +1472,7 @@ class ControllerFileManager:
 
     def cycle_home_and_favorites(self) -> None:
         """Cycle between Favorites page and Home directory."""
+        self._dismiss_context_menu(force=True)
         targets: list[tuple[str, Path]] = []
 
         fav_dir = self._ensure_favorites_dir()
@@ -1194,6 +1529,46 @@ class ControllerFileManager:
                         env[k] = v.strip()
         return env
 
+    def _resolve_wrapper_cmd(self, profile: dict) -> tuple[list[str] | None, str]:
+        """Resolve per-profile wrapper or global default wrapper (e.g., lsfg-vk)."""
+        prof_wrap = str(profile.get("wrapper", "") or "").strip()
+        global_wrap = str(self.cfg.get("default_wrapper", "") or "").strip()
+        raw_wrap = prof_wrap or global_wrap
+        if not raw_wrap:
+            return [], ""
+
+        try:
+            parts = shlex.split(raw_wrap)
+        except ValueError as exc:
+            msg = f"Invalid wrapper syntax '{raw_wrap}': {exc}"
+            self._set_status(msg)
+            self._show_notice("Invalid Wrapper", msg)
+            return None, ""
+
+        if not parts:
+            return [], ""
+
+        exe_token = str(Path(parts[0]).expanduser())
+        resolved_exe: str | None = None
+        p = Path(exe_token)
+        if p.is_file() and os.access(p, os.X_OK):
+            resolved_exe = str(p)
+        else:
+            resolved_exe = shutil.which(exe_token)
+
+        if not resolved_exe:
+            msg = (
+                f"Wrapper '{raw_wrap}' could not be found.\n\n"
+                "Check that the wrapper binary/script (such as lsfg-vk) is installed or set its full path."
+            )
+            self._set_status(f"Wrapper not found: {raw_wrap}")
+            self._show_notice("Wrapper Not Found", msg)
+            return None, ""
+
+        wrapper_args = [str(Path(arg).expanduser()) if arg.startswith("~") else arg for arg in parts[1:]]
+        label = Path(resolved_exe).name
+        return [resolved_exe, *wrapper_args], label
+
     def _resolve_wine_for_confirm(self, profile: dict) -> tuple[str | None, str]:
         """Resolve runner override, custom Wine binary, or default Wine binary."""
         override_raw = str(profile.get("runner_override", "") or "").strip()
@@ -1243,7 +1618,12 @@ class ControllerFileManager:
 
     def _split_extra_args(self, profile: dict) -> list[str]:
         raw_args = str(profile.get("launch_args", "") or "").strip()
-        return raw_args.split() if raw_args else []
+        if not raw_args:
+            return []
+        try:
+            return shlex.split(raw_args)
+        except ValueError:
+            return raw_args.split()
 
     def _activate_file(self, file_path: Path) -> None:
         if not (_is_wine_launchable(file_path) or _is_linux_launchable(file_path)):
@@ -1261,6 +1641,13 @@ class ControllerFileManager:
             return
 
         profile = self._get_profile(file_path)
+        wrapper_cmd, wrapper_label = self._resolve_wrapper_cmd(profile)
+        if wrapper_cmd is None:
+            return
+
+        mako_launcher = _find_mako_renderer_launcher()
+        use_mako_fg = bool(profile.get("mako_frame_gen", False)) and bool(mako_launcher)
+
         env = self._build_launch_env(profile)
         extra_args = self._split_extra_args(profile)
         use_mangohud = bool(profile.get("mangohud", False))
@@ -1276,7 +1663,18 @@ class ControllerFileManager:
                 cmd = [wine_cmd, str(file_path), *extra_args]
             if mangohud_bin:
                 cmd = [mangohud_bin, *cmd]
-            tag = f"{mode_label}: {Path(wine_cmd).name}" + (" + MangoHud" if use_mangohud else "")
+            if wrapper_cmd:
+                cmd = [*wrapper_cmd, *cmd]
+            if use_mako_fg and mako_launcher:
+                cmd = [mako_launcher, *cmd]
+            tag_parts = [f"{mode_label}: {Path(wine_cmd).name}"]
+            if use_mako_fg:
+                tag_parts.append("MAKO FG")
+            if wrapper_label:
+                tag_parts.append(f"wrap:{wrapper_label}")
+            if use_mangohud:
+                tag_parts.append("MangoHud")
+            tag = " + ".join(tag_parts)
         else:
             try:
                 if not os.access(file_path, os.X_OK):
@@ -1289,7 +1687,18 @@ class ControllerFileManager:
             cmd = [str(file_path), *extra_args]
             if mangohud_bin:
                 cmd = [mangohud_bin, *cmd]
-            tag = "Linux" + (" + MangoHud" if use_mangohud else "")
+            if wrapper_cmd:
+                cmd = [*wrapper_cmd, *cmd]
+            if use_mako_fg and mako_launcher:
+                cmd = [mako_launcher, *cmd]
+            tag_parts = ["Linux"]
+            if use_mako_fg:
+                tag_parts.append("MAKO FG")
+            if wrapper_label:
+                tag_parts.append(f"wrap:{wrapper_label}")
+            if use_mangohud:
+                tag_parts.append("MangoHud")
+            tag = " + ".join(tag_parts)
 
         try:
             proc = subprocess.Popen(
@@ -1310,6 +1719,7 @@ class ControllerFileManager:
             self._show_notice("Launch Error", f"Could not run {file_path.name}:\n{exc}")
 
     def force_stop_selected(self) -> None:
+        self._dismiss_context_menu(force=True)
         self._cleanup_finished_processes()
         entry = self._selected_entry()
         target_key: str | None = None
@@ -1362,6 +1772,7 @@ class ControllerFileManager:
         self._set_status(f"Force stopped {target_name} (PID {pid})")
 
     def activate_selected(self) -> None:
+        self._dismiss_context_menu(force=True)
         if self.active_modal is not None and self.active_modal.winfo_exists():
             self._activate_modal_focused()
             return
@@ -1380,6 +1791,7 @@ class ControllerFileManager:
         self._activate_file(path)
 
     def open_game_profile_dialog(self) -> None:
+        self._dismiss_context_menu(force=True)
         entry = self._selected_entry()
         if not entry or entry[2] or not _is_favorite_candidate(entry[1]):
             msg = "Select a Wine target (.exe/.bat/.msi/.msu/.com) or Linux binary/AppImage to edit its launch profile."
@@ -1389,12 +1801,13 @@ class ControllerFileManager:
 
         target_path = entry[1]
         prof = self._get_profile(target_path)
+        mako_installed = _find_mako_renderer_launcher() is not None
 
         self.close_notice()
         win = tk.Toplevel(self.root)
         win.title(f"Game Profile — {target_path.name}")
-        win.geometry("640x400")
-        win.minsize(560, 350)
+        win.geometry("640x460")
+        win.minsize(560, 400)
         win.configure(bg=THEME["bg_surface"])
         win.transient(self.root)
 
@@ -1415,63 +1828,95 @@ class ControllerFileManager:
         mangohud_var = tk.BooleanVar(value=bool(prof.get("mangohud", False)))
         mangohud_chk = ttk.Checkbutton(
             frame,
-            text="Enable MangoHud overlay for this game (sets MANGOHUD=1 & wraps launch)",
+            text="Enable MangoHud overlay",
             variable=mangohud_var,
             style="App.TCheckbutton",
         )
-        mangohud_chk.grid(row=2, column=0, columnspan=3, sticky=tk.W, pady=(0, 6))
+        mangohud_chk.grid(row=2, column=0, columnspan=3, sticky=tk.W, pady=(0, 4))
+
+        mako_fg_var = tk.BooleanVar(value=bool(prof.get("mako_frame_gen", False)) if mako_installed else False)
+        mako_fg_chk: ttk.Checkbutton | None = None
+        if mako_installed:
+            mako_fg_chk = ttk.Checkbutton(
+                frame,
+                text="Enable MAKO Frame Gen",
+                variable=mako_fg_var,
+                style="App.TCheckbutton",
+            )
+            mako_fg_chk.grid(row=3, column=0, columnspan=3, sticky=tk.W, pady=(0, 6))
 
         tk.Label(frame, text="WINEPREFIX (optional):", bg=THEME["bg_surface"], fg=THEME["fg_primary"]).grid(
-            row=3, column=0, sticky=tk.W, pady=5
+            row=4, column=0, sticky=tk.W, pady=5
         )
         prefix_entry = ttk.Entry(frame, width=42, style="App.TEntry", font=("Consolas", 9))
         prefix_entry.insert(0, str(prof.get("wine_prefix", "") or ""))
-        prefix_entry.grid(row=3, column=1, sticky=tk.EW, padx=8, pady=5)
+        prefix_entry.grid(row=4, column=1, sticky=tk.EW, padx=8, pady=5)
 
         def browse_prefix():
+            self._dismiss_context_menu(force=True)
             picked = filedialog.askdirectory(parent=win, title="Select WINEPREFIX Folder")
             if picked:
                 prefix_entry.delete(0, tk.END)
                 prefix_entry.insert(0, picked)
 
         prefix_btn = ttk.Button(frame, text="Browse...", style="App.TButton", command=browse_prefix)
-        prefix_btn.grid(row=3, column=2, pady=5)
+        prefix_btn.grid(row=4, column=2, pady=5)
 
         tk.Label(frame, text="Runner Override (optional):", bg=THEME["bg_surface"], fg=THEME["fg_primary"]).grid(
-            row=4, column=0, sticky=tk.W, pady=5
+            row=5, column=0, sticky=tk.W, pady=5
         )
         runner_entry = ttk.Entry(frame, width=42, style="App.TEntry", font=("Consolas", 9))
         runner_entry.insert(0, str(prof.get("runner_override", "") or ""))
-        runner_entry.grid(row=4, column=1, sticky=tk.EW, padx=8, pady=5)
+        runner_entry.grid(row=5, column=1, sticky=tk.EW, padx=8, pady=5)
 
         def browse_runner():
+            self._dismiss_context_menu(force=True)
             picked = filedialog.askopenfilename(parent=win, title="Select Custom Runner / Wine Binary")
             if picked:
                 runner_entry.delete(0, tk.END)
                 runner_entry.insert(0, picked)
 
         runner_btn = ttk.Button(frame, text="Browse...", style="App.TButton", command=browse_runner)
-        runner_btn.grid(row=4, column=2, pady=5)
+        runner_btn.grid(row=5, column=2, pady=5)
+
+        tk.Label(frame, text="Wrapper :", bg=THEME["bg_surface"], fg=THEME["fg_primary"]).grid(
+            row=6, column=0, sticky=tk.W, pady=5
+        )
+        wrapper_entry = ttk.Entry(frame, width=42, style="App.TEntry", font=("Consolas", 9))
+        wrapper_entry.insert(0, str(prof.get("wrapper", "") or ""))
+        wrapper_entry.grid(row=6, column=1, sticky=tk.EW, padx=8, pady=5)
+
+        def browse_wrapper():
+            self._dismiss_context_menu(force=True)
+            picked = filedialog.askopenfilename(parent=win, title="Select Wrapper Command / Script")
+            if picked:
+                wrapper_entry.delete(0, tk.END)
+                wrapper_entry.insert(0, picked)
+
+        wrapper_btn = ttk.Button(frame, text="Browse...", style="App.TButton", command=browse_wrapper)
+        wrapper_btn.grid(row=6, column=2, pady=5)
 
         tk.Label(frame, text="Extra Env Vars (KEY=VAL):", bg=THEME["bg_surface"], fg=THEME["fg_primary"]).grid(
-            row=5, column=0, sticky=tk.W, pady=5
+            row=7, column=0, sticky=tk.W, pady=5
         )
         env_entry = ttk.Entry(frame, width=42, style="App.TEntry", font=("Consolas", 9))
         env_entry.insert(0, str(prof.get("env_vars", "") or ""))
-        env_entry.grid(row=5, column=1, columnspan=2, sticky=tk.EW, padx=(8, 0), pady=5)
+        env_entry.grid(row=7, column=1, columnspan=2, sticky=tk.EW, padx=(8, 0), pady=5)
 
         tk.Label(frame, text="Launch Arguments:", bg=THEME["bg_surface"], fg=THEME["fg_primary"]).grid(
-            row=6, column=0, sticky=tk.W, pady=5
+            row=8, column=0, sticky=tk.W, pady=5
         )
         args_entry = ttk.Entry(frame, width=42, style="App.TEntry", font=("Consolas", 9))
         args_entry.insert(0, str(prof.get("launch_args", "") or ""))
-        args_entry.grid(row=6, column=1, columnspan=2, sticky=tk.EW, padx=(8, 0), pady=5)
+        args_entry.grid(row=8, column=1, columnspan=2, sticky=tk.EW, padx=(8, 0), pady=5)
 
         def save_profile_and_close():
             updated = {
                 "mangohud": bool(mangohud_var.get()),
+                "mako_frame_gen": bool(mako_fg_var.get()) if mako_installed else False,
                 "wine_prefix": prefix_entry.get().strip(),
                 "runner_override": runner_entry.get().strip(),
+                "wrapper": wrapper_entry.get().strip(),
                 "env_vars": env_entry.get().strip(),
                 "launch_args": args_entry.get().strip(),
             }
@@ -1491,7 +1936,7 @@ class ControllerFileManager:
             win.destroy()
 
         btn_bar = ttk.Frame(frame, style="Card.TFrame")
-        btn_bar.grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=(16, 0))
+        btn_bar.grid(row=9, column=0, columnspan=3, sticky=tk.EW, pady=(16, 0))
         clear_btn = ttk.Button(btn_bar, text="Clear Profile", style="App.TButton", command=clear_profile_and_close)
         clear_btn.pack(side=tk.LEFT)
         cancel_btn = ttk.Button(
@@ -1507,18 +1952,34 @@ class ControllerFileManager:
         frame.columnconfigure(1, weight=1)
         win.bind("<Destroy>", lambda _e: self._clear_modal_focusables(win))
         win.protocol("WM_DELETE_WINDOW", lambda: (self._clear_modal_focusables(win), win.destroy()))
-        self._register_modal_focusables(
-            win,
-            [mangohud_chk, prefix_entry, prefix_btn, runner_entry, runner_btn, env_entry, args_entry, save_btn, clear_btn, cancel_btn],
-            initial_idx=0,
+
+        focusables = [mangohud_chk]
+        if mako_fg_chk is not None:
+            focusables.append(mako_fg_chk)
+        focusables.extend(
+            [
+                prefix_entry,
+                prefix_btn,
+                runner_entry,
+                runner_btn,
+                wrapper_entry,
+                wrapper_btn,
+                env_entry,
+                args_entry,
+                save_btn,
+                clear_btn,
+                cancel_btn,
+            ]
         )
+        self._register_modal_focusables(win, focusables, initial_idx=0)
 
     def open_settings_dialog(self) -> None:
+        self._dismiss_context_menu(force=True)
         self.close_notice()
         win = tk.Toplevel(self.root)
         win.title("Wine, Favorites & Controller Settings")
-        win.geometry("660x440")
-        win.minsize(580, 400)
+        win.geometry("680x480")
+        win.minsize(600, 440)
         win.configure(bg=THEME["bg_surface"])
         win.transient(self.root)
 
@@ -1547,6 +2008,7 @@ class ControllerFileManager:
         custom_entry.grid(row=2, column=1, sticky=tk.EW, padx=8, pady=5)
 
         def browse_custom_wine():
+            self._dismiss_context_menu(force=True)
             picked = filedialog.askopenfilename(parent=win, title="Choose Custom Wine Binary")
             if picked:
                 custom_entry.delete(0, tk.END)
@@ -1555,38 +2017,56 @@ class ControllerFileManager:
         custom_browse_btn = ttk.Button(frame, text="Browse...", style="App.TButton", command=browse_custom_wine)
         custom_browse_btn.grid(row=2, column=2, pady=5)
 
-        tk.Label(frame, text="Favorites Folder:", bg=THEME["bg_surface"], fg=THEME["fg_primary"]).grid(
+        tk.Label(frame, text="Wrapper:", bg=THEME["bg_surface"], fg=THEME["fg_primary"]).grid(
             row=3, column=0, sticky=tk.W, pady=5
+        )
+        default_wrap_entry = ttk.Entry(frame, width=42, style="App.TEntry", font=("Consolas", 9))
+        default_wrap_entry.insert(0, str(self.cfg.get("default_wrapper", "") or ""))
+        default_wrap_entry.grid(row=3, column=1, sticky=tk.EW, padx=8, pady=5)
+
+        def browse_default_wrap():
+            self._dismiss_context_menu(force=True)
+            picked = filedialog.askopenfilename(parent=win, title="Choose Default Wrapper")
+            if picked:
+                default_wrap_entry.delete(0, tk.END)
+                default_wrap_entry.insert(0, picked)
+
+        wrap_browse_btn = ttk.Button(frame, text="Browse...", style="App.TButton", command=browse_default_wrap)
+        wrap_browse_btn.grid(row=3, column=2, pady=5)
+
+        tk.Label(frame, text="Favorites Folder:", bg=THEME["bg_surface"], fg=THEME["fg_primary"]).grid(
+            row=4, column=0, sticky=tk.W, pady=5
         )
         fav_dir_entry = ttk.Entry(frame, width=42, style="App.TEntry", font=("Consolas", 9))
         fav_dir_entry.insert(0, str(self.favorites_dir))
-        fav_dir_entry.grid(row=3, column=1, sticky=tk.EW, padx=8, pady=5)
+        fav_dir_entry.grid(row=4, column=1, sticky=tk.EW, padx=8, pady=5)
 
         def browse_fav_dir():
+            self._dismiss_context_menu(force=True)
             picked_dir = filedialog.askdirectory(parent=win, title="Choose Favorites Folder")
             if picked_dir:
                 fav_dir_entry.delete(0, tk.END)
                 fav_dir_entry.insert(0, picked_dir)
 
         fav_browse_btn = ttk.Button(frame, text="Browse...", style="App.TButton", command=browse_fav_dir)
-        fav_browse_btn.grid(row=3, column=2, pady=5)
+        fav_browse_btn.grid(row=4, column=2, pady=5)
 
         show_hidden_var = tk.BooleanVar(value=bool(self.cfg.get("show_hidden", False)))
         hidden_chk = ttk.Checkbutton(
             frame, text="Show hidden files and folders (.*)", variable=show_hidden_var, style="App.TCheckbutton"
         )
-        hidden_chk.grid(row=4, column=0, columnspan=2, sticky=tk.W, pady=(8, 4))
+        hidden_chk.grid(row=5, column=0, columnspan=2, sticky=tk.W, pady=(8, 4))
 
         tk.Label(frame, text="Stick Deadzone (0.05 - 0.95):", bg=THEME["bg_surface"], fg=THEME["fg_primary"]).grid(
-            row=5, column=0, sticky=tk.W, pady=5
+            row=6, column=0, sticky=tk.W, pady=5
         )
         dz_entry = ttk.Entry(frame, width=12, style="App.TEntry", font=("Consolas", 9))
         dz_entry.insert(0, str(self.cfg.get("deadzone", 0.45)))
-        dz_entry.grid(row=5, column=1, sticky=tk.W, padx=8, pady=5)
+        dz_entry.grid(row=6, column=1, sticky=tk.W, padx=8, pady=5)
 
-        ttk.Separator(frame, orient=tk.HORIZONTAL).grid(row=6, column=0, columnspan=3, sticky=tk.EW, pady=10)
+        ttk.Separator(frame, orient=tk.HORIZONTAL).grid(row=7, column=0, columnspan=3, sticky=tk.EW, pady=10)
         ttk.Label(frame, text="Controller Button Bindings", style="Title.TLabel").grid(
-            row=7, column=0, columnspan=3, sticky=tk.W, pady=(0, 4)
+            row=8, column=0, columnspan=3, sticky=tk.W, pady=(0, 4)
         )
 
         btn_map_var = tk.StringVar()
@@ -1596,7 +2076,7 @@ class ControllerFileManager:
             btn_map_var.set(
                 f"Confirm: {b['confirm']}  |  Back: {b['back']}  |  "
                 f"Home/Fav: {b['cycle_home_favorites']}  |  Fav/Unfav: {b['toggle_favorite_exe']}  |  "
-                f"LB/RB: {b['page_up']}/{b['page_down']}"
+                f"Settings: {b.get('settings', 6)}  |  LB/RB: {b['page_up']}/{b['page_down']}"
             )
 
         refresh_btn_map_text()
@@ -1606,9 +2086,10 @@ class ControllerFileManager:
             bg=THEME["bg_surface"],
             fg=THEME["fg_muted"],
             font=("Consolas", 8),
-        ).grid(row=8, column=0, columnspan=3, sticky=tk.W, pady=(0, 8))
+        ).grid(row=9, column=0, columnspan=3, sticky=tk.W, pady=(0, 8))
 
         def remap_button(action_key: str):
+            self._dismiss_context_menu(force=True)
             self._set_status(f"Press any controller button to bind '{action_key}'...")
             win.update_idletasks()
             pygame.event.clear(pygame.JOYBUTTONDOWN)
@@ -1626,19 +2107,21 @@ class ControllerFileManager:
                 win.update()
 
         def restore_default_binds():
+            self._dismiss_context_menu(force=True)
             self.cfg["buttons"] = dict(DEFAULT_BUTTONS)
             save_config(self.cfg)
             refresh_btn_map_text()
             self._set_status("Restored default controller button bindings.")
 
         remap_bar = ttk.Frame(frame, style="Card.TFrame")
-        remap_bar.grid(row=9, column=0, columnspan=3, sticky=tk.W, pady=2)
+        remap_bar.grid(row=10, column=0, columnspan=3, sticky=tk.W, pady=2)
         remap_btns: list = []
         for label, key in [
             ("Bind Confirm", "confirm"),
             ("Bind Back", "back"),
             ("Bind Home/Fav", "cycle_home_favorites"),
             ("Bind Fav/Unfav", "toggle_favorite_exe"),
+            ("Bind Settings", "settings"),
         ]:
             b_btn = ttk.Button(remap_bar, text=label, style="App.TButton", command=lambda k=key: remap_button(k))
             b_btn.pack(side=tk.LEFT, padx=(0, 4))
@@ -1647,6 +2130,7 @@ class ControllerFileManager:
         def save_and_close():
             self.cfg["wine_binary"] = wine_entry.get().strip() or "wine"
             self.cfg["custom_wine_binary"] = custom_entry.get().strip()
+            self.cfg["default_wrapper"] = default_wrap_entry.get().strip()
             self.cfg["favorites_dir"] = fav_dir_entry.get().strip() or str(DEFAULT_FAV_DIR)
             self.cfg["show_hidden"] = bool(show_hidden_var.get())
             try:
@@ -1663,7 +2147,7 @@ class ControllerFileManager:
             win.destroy()
 
         action_bar = ttk.Frame(frame, style="Card.TFrame")
-        action_bar.grid(row=10, column=0, columnspan=3, sticky=tk.EW, pady=(16, 0))
+        action_bar.grid(row=11, column=0, columnspan=3, sticky=tk.EW, pady=(16, 0))
         restore_btn = ttk.Button(
             action_bar, text="Restore Default Binds", style="App.TButton", command=restore_default_binds
         )
@@ -1686,6 +2170,8 @@ class ControllerFileManager:
             wine_entry,
             custom_entry,
             custom_browse_btn,
+            default_wrap_entry,
+            wrap_browse_btn,
             fav_dir_entry,
             fav_browse_btn,
             hidden_chk,
@@ -1745,6 +2231,8 @@ class ControllerFileManager:
         repeat_delay = int(self.cfg.get("repeat_delay_ms", 380))
         repeat_interval = int(self.cfg.get("repeat_interval_ms", 110))
         btns = self.cfg.get("buttons", DEFAULT_BUTTONS)
+        settings_btn = int(btns.get("settings", 6))
+        bound_values = {int(v) for v in btns.values() if isinstance(v, (int, float))}
         modal_open = self.active_modal is not None and self.active_modal.winfo_exists()
 
         events = pygame.event.get()
@@ -1790,7 +2278,7 @@ class ControllerFileManager:
                     self.page_selection(-1)
                 elif b == btns.get("page_down", 10):
                     self.page_selection(1)
-                elif b == btns.get("settings", 6):
+                elif b == settings_btn or (settings_btn == 6 and b == 7 and 7 not in bound_values):
                     self.open_settings_dialog()
 
         nav_dir = self._read_dpad_dir(deadzone)
@@ -1808,6 +2296,7 @@ class ControllerFileManager:
         self.root.after(25, self._poll_controller)
 
     def on_close(self) -> None:
+        self._dismiss_context_menu(force=True)
         self.close_notice()
         save_config(self.cfg)
         try:
