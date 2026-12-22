@@ -3,6 +3,7 @@ import datetime
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -62,6 +63,62 @@ def _find_mako_renderer_launcher() -> str | None:
         except OSError:
             continue
     return None
+
+
+
+def _mako_config_path() -> Path:
+    """Resolve MAKO's active configuration path."""
+    explicit = os.environ.get("MAKO_CONFIG", "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    config_home = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return config_home / "mako-render" / "conf.toml"
+
+
+def _ensure_mako_profile(profile_name: str) -> Path:
+    """Create a basic MAKO profile for this app/game if it does not exist."""
+    profile_name = str(profile_name).strip() or "Application"
+    config_path = _mako_config_path()
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+
+    existing_text = config_path.read_text(encoding="utf-8") if config_path.exists() else ""
+    if not existing_text.strip():
+        existing_text = "version = 2\n\n"
+    elif not re.search(r"(?m)^version\s*=", existing_text):
+        existing_text = "version = 2\n\n" + existing_text
+
+    try:
+        import tomllib
+        parsed = tomllib.loads(existing_text)
+    except Exception as exc:
+        raise ValueError(f"MAKO config is not valid TOML: {exc}") from exc
+
+    profiles = parsed.get("profile", [])
+    profile_names = {
+        str(item.get("name", ""))
+        for item in profiles
+        if isinstance(item, dict)
+    } if isinstance(profiles, list) else set()
+
+    # Keep existing profiles and their settings untouched.
+    if profile_name not in profile_names:
+        quoted_name = json.dumps(profile_name, ensure_ascii=False)
+        separator = "" if existing_text.endswith("\n\n") else (
+            "\n" if existing_text.endswith("\n") else "\n\n"
+        )
+        existing_text += (
+            f"{separator}[[profile]]\n"
+            f"name = {quoted_name}\n"
+            "active_in = []\n"
+            "frame_generation_provisioned = true\n"
+            "frame_generation_enabled = true\n"
+            "multiplier = 2\n"
+        )
+
+    config_path.write_text(existing_text, encoding="utf-8")
+    return config_path
 
 
 def _has_pip(python_exe: str, extra_env: dict[str, str] | None = None) -> bool:
@@ -1649,6 +1706,20 @@ class ControllerFileManager:
         use_mako_fg = bool(profile.get("mako_frame_gen", False)) and bool(mako_launcher)
 
         env = self._build_launch_env(profile)
+        if use_mako_fg:
+            try:
+                # Name the MAKO profile after the selected executable.
+                mako_profile_name = file_path.stem.strip() or file_path.name
+                _ensure_mako_profile(mako_profile_name)
+                # Explicitly select this app/game profile for the launch.
+                env["MAKO_PROFILE"] = mako_profile_name
+            except Exception as exc:
+                self._set_status(f"Could not prepare MAKO profile: {exc}")
+                self._show_notice(
+                    "MAKO Profile Error",
+                    f"Could not create or verify the MAKO profile for '{file_path.name}':\n{exc}",
+                )
+                return
         extra_args = self._split_extra_args(profile)
         use_mangohud = bool(profile.get("mangohud", False))
         mangohud_bin = shutil.which("mangohud") if use_mangohud else None
